@@ -2,6 +2,9 @@
 
 import argparse
 import csv
+import json
+import os
+import shutil
 import signal
 import socket
 import sys
@@ -298,8 +301,10 @@ class DeltaCalculator:
 
 
 class Renderer:
-    def __init__(self, width: int = 120):
-        self.width = width
+    def __init__(self, width: Optional[int] = None):
+        if width is None:
+            width = shutil.get_terminal_size((120, 20)).columns
+        self.width = max(width, 60)
 
     def _top(self) -> str:
         return "┌" + "─" * (self.width - 2) + "┐"
@@ -455,6 +460,7 @@ def main() -> None:
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--framed", action="store_true")
     parser.add_argument("--warmup", type=float, default=0.25)
+    parser.add_argument("--width", type=int, default=None)
     args = parser.parse_args()
 
     if args.interval < 0:
@@ -465,9 +471,13 @@ def main() -> None:
         print("warmup must be non-negative", file=sys.stderr)
         sys.exit(1)
 
+    if args.count < 0:
+        print("count must be non-negative", file=sys.stderr)
+        sys.exit(1)
+
     collector = ProcCollector()
     calculator = DeltaCalculator()
-    renderer = Renderer()
+    renderer = Renderer(width=args.width)
 
     exporter = None
     if args.csv:
@@ -482,7 +492,7 @@ def main() -> None:
         derived = calculator.derive(prev, curr)
 
         if args.json:
-            print(asdict(derived))
+            print(json.dumps(asdict(derived), ensure_ascii=False))
         elif args.framed:
             renderer.print_framed(derived)
         else:
@@ -502,7 +512,7 @@ def main() -> None:
         derived = calculator.derive(prev, curr)
 
         if args.json:
-            print(asdict(derived))
+            print(json.dumps(asdict(derived), ensure_ascii=False))
         elif args.framed:
             renderer.print_framed(derived)
         else:
