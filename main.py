@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import argparse
 import csv
 import json
@@ -10,7 +12,9 @@ import socket
 import sys
 import time
 from dataclasses import asdict, dataclass
-from typing import Optional
+from datetime import datetime, timezone
+from fnmatch import fnmatch
+from typing import Iterable, Optional
 
 
 running = True
@@ -21,7 +25,7 @@ def signal_handler(_sig, _frame) -> None:
     running = False
 
 
-@dataclass
+@dataclass(slots=True)
 class RawSnapshot:
     timestamp: float
     host: str
@@ -42,9 +46,10 @@ class RawSnapshot:
     tx_bytes_total: int
 
 
-@dataclass
+@dataclass(slots=True)
 class DerivedSnapshot:
     timestamp: float
+    timestamp_iso: str
     host: str
     elapsed_s: float
     load1: float
@@ -73,11 +78,42 @@ class DerivedSnapshot:
     tx_rate_Bps: float
 
 
+class DeviceMatcher:
+    def __init__(self, include: Optional[str], exclude: Optional[str]):
+        self.include_patterns = self._parse_patterns(include)
+        self.exclude_patterns = self._parse_patterns(exclude)
+
+    @staticmethod
+    def _parse_patterns(value: Optional[str]) -> list[str]:
+        if not value:
+            return []
+        return [item.strip() for item in value.split(",") if item.strip()]
+
+    def matches(self, name: str) -> bool:
+        if self.include_patterns and not any(fnmatch(name, pat) for pat in self.include_patterns):
+            return False
+        if self.exclude_patterns and any(fnmatch(name, pat) for pat in self.exclude_patterns):
+            return False
+        return True
+
+
 class ProcCollector:
+    def __init__(
+        self,
+        disk_matcher: DeviceMatcher,
+        net_matcher: DeviceMatcher,
+        include_loopback: bool = False,
+    ):
+        self.disk_matcher = disk_matcher
+        self.net_matcher = net_matcher
+        self.include_loopback = include_loopback
+
     def read_load(self) -> tuple[float, float, float]:
         try:
             with open("/proc/loadavg", "r", encoding="utf-8") as f:
                 parts = f.read().split()
+            if len(parts) < 3:
+                return 0.0, 0.0, 0.0
             return float(parts[0]), float(parts[1]), float(parts[2])
         except (FileNotFoundError, IndexError, ValueError, OSError):
             return 0.0, 0.0, 0.0
@@ -132,8 +168,11 @@ class ProcCollector:
     def read_cpu(self) -> tuple[int, int]:
         try:
             with open("/proc/stat", "r", encoding="utf-8") as f:
-                parts = f.readline().split()[1:]
-            values = [int(x) for x in parts]
+                line = f.readline()
+            parts = line.split()
+            if not parts or parts[0] != "cpu":
+                return 0, 0
+            values = [int(x) for x in parts[1:]]
             if len(values) < 4:
                 return 0, 0
             idle = values[3] + (values[4] if len(values) > 4 else 0)
@@ -141,6 +180,9 @@ class ProcCollector:
             return idle, total
         except (FileNotFoundError, ValueError, OSError, IndexError):
             return 0, 0
+
+    def _default_disk_skip(self, dev: str) -> bool:
+        return dev.startswith("loop") or dev.startswith("ram")
 
     def read_diskstats(self) -> tuple[int, int]:
         read_ios = 0
@@ -152,12 +194,9 @@ class ProcCollector:
                     if len(parts) < 14:
                         continue
                     dev = parts[2]
-                    if (
-                        dev.startswith("loop")
-                        or dev.startswith("ram")
-                        or dev.startswith("dm-")
-                        or dev.startswith("md")
-                    ):
+                    if self._default_disk_skip(dev):
+                        continue
+                    if not self.disk_matcher.matches(dev):
                         continue
                     try:
                         read_ios += int(parts[3])
@@ -179,10 +218,12 @@ class ProcCollector:
                     continue
                 iface, data = line.split(":", 1)
                 iface = iface.strip()
-                if iface == "lo":
+                if not self.include_loopback and iface == "lo":
+                    continue
+                if not self.net_matcher.matches(iface):
                     continue
                 parts = data.split()
-                if len(parts) < 9:
+                if len(parts) < 16:
                     continue
                 try:
                     rx += int(parts[0])
@@ -223,6 +264,9 @@ class ProcCollector:
 
 
 class DeltaCalculator:
+    def __init__(self, clamp_cpu: bool = True):
+        self.clamp_cpu = clamp_cpu
+
     def _delta_rate(self, prev: int, curr: int, elapsed_s: float) -> float:
         if elapsed_s <= 0:
             return 0.0
@@ -237,11 +281,16 @@ class DeltaCalculator:
         if total_delta <= 0:
             return None
         usage = 100.0 * (1.0 - (idle_delta / total_delta))
-        if usage < 0.0:
-            return 0.0
-        if usage > 100.0:
-            return 100.0
+        if self.clamp_cpu:
+            if usage < 0.0:
+                return 0.0
+            if usage > 100.0:
+                return 100.0
         return usage
+
+    @staticmethod
+    def _iso_timestamp(ts: float) -> str:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().isoformat(timespec="seconds")
 
     def derive(self, prev: Optional[RawSnapshot], curr: RawSnapshot) -> DerivedSnapshot:
         mem_used = max(curr.mem_total_bytes - curr.mem_available_bytes, 0)
@@ -271,6 +320,7 @@ class DeltaCalculator:
 
         return DerivedSnapshot(
             timestamp=curr.timestamp,
+            timestamp_iso=self._iso_timestamp(curr.timestamp),
             host=curr.host,
             elapsed_s=elapsed_s,
             load1=curr.load1,
@@ -301,10 +351,11 @@ class DeltaCalculator:
 
 
 class Renderer:
-    def __init__(self, width: Optional[int] = None):
+    def __init__(self, width: Optional[int] = None, use_iso_time: bool = False):
         if width is None:
             width = shutil.get_terminal_size((120, 20)).columns
         self.width = max(width, 60)
+        self.use_iso_time = use_iso_time
 
     def _top(self) -> str:
         return "┌" + "─" * (self.width - 2) + "┐"
@@ -322,7 +373,7 @@ class Renderer:
         return f"│ {text.ljust(inner)} │"
 
     def _fmt_bytes(self, value: int) -> str:
-        units = ["B", "KiB", "MiB", "GiB", "TiB"]
+        units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
         v = float(value)
         idx = 0
         while v >= 1024.0 and idx < len(units) - 1:
@@ -331,7 +382,7 @@ class Renderer:
         return f"{v:.1f} {units[idx]}"
 
     def _fmt_rate(self, value: float) -> str:
-        units = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"]
+        units = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s", "PiB/s"]
         v = float(value)
         idx = 0
         while v >= 1024.0 and idx < len(units) - 1:
@@ -340,17 +391,22 @@ class Renderer:
         return f"{v:.2f} {units[idx]}"
 
     def _fmt_ops(self, value: float) -> str:
+        if value >= 1_000_000_000:
+            return f"{value / 1_000_000_000:.2f} G/s"
         if value >= 1_000_000:
             return f"{value / 1_000_000:.2f} M/s"
         if value >= 1_000:
             return f"{value / 1_000:.2f} K/s"
         return f"{value:.2f} /s"
 
+    def _timestamp_text(self, d: DerivedSnapshot) -> str:
+        return d.timestamp_iso if self.use_iso_time else str(int(d.timestamp))
+
     def print_framed(self, d: DerivedSnapshot) -> None:
         cpu_text = f"{d.cpu_usage_pct:.2f}%" if d.cpu_usage_pct is not None else "N/A"
 
         print(self._top())
-        print(self._line(f"PERF-CHECK DELTA  host={d.host}  ts={int(d.timestamp)}  elapsed={d.elapsed_s:.3f}s"))
+        print(self._line(f"PERF-CHECK DELTA  host={d.host}  ts={self._timestamp_text(d)}  elapsed={d.elapsed_s:.3f}s"))
         print(self._mid())
         print(self._line(f"CPU  usage={cpu_text}    LOAD  {d.load1:.2f}/{d.load5:.2f}/{d.load15:.2f}"))
         print(self._line(f"MEM  used={self._fmt_bytes(d.mem_used_bytes)} ({d.mem_used_pct:.1f}%)    available={self._fmt_bytes(d.mem_available_bytes)}    total={self._fmt_bytes(d.mem_total_bytes)}"))
@@ -363,7 +419,7 @@ class Renderer:
     def print_line(self, d: DerivedSnapshot) -> None:
         cpu_text = f"{d.cpu_usage_pct:.2f}%" if d.cpu_usage_pct is not None else "N/A"
         print(
-            f"{int(d.timestamp)} {d.host} "
+            f"{self._timestamp_text(d)} {d.host} "
             f"elapsed={d.elapsed_s:.3f}s "
             f"cpu={cpu_text} "
             f"load={d.load1:.2f}/{d.load5:.2f}/{d.load15:.2f} "
@@ -376,6 +432,37 @@ class Renderer:
 
 
 class CsvExporter:
+    HEADER = [
+        "timestamp",
+        "timestamp_iso",
+        "host",
+        "elapsed_s",
+        "load1",
+        "load5",
+        "load15",
+        "mem_total_bytes",
+        "mem_available_bytes",
+        "mem_used_bytes",
+        "mem_used_pct",
+        "swap_total_bytes",
+        "swap_free_bytes",
+        "swap_used_bytes",
+        "swap_used_pct",
+        "pswpin_total",
+        "pswpout_total",
+        "swapin_rate_per_s",
+        "swapout_rate_per_s",
+        "cpu_usage_pct",
+        "read_ios_total",
+        "write_ios_total",
+        "read_iops",
+        "write_iops",
+        "rx_bytes_total",
+        "tx_bytes_total",
+        "rx_rate_Bps",
+        "tx_rate_Bps",
+    ]
+
     def __init__(self, path: str):
         self.path = path
 
@@ -385,41 +472,14 @@ class CsvExporter:
             return
         with open(self.path, "a", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-            writer.writerow([
-                "timestamp",
-                "host",
-                "elapsed_s",
-                "load1",
-                "load5",
-                "load15",
-                "mem_total_bytes",
-                "mem_available_bytes",
-                "mem_used_bytes",
-                "mem_used_pct",
-                "swap_total_bytes",
-                "swap_free_bytes",
-                "swap_used_bytes",
-                "swap_used_pct",
-                "pswpin_total",
-                "pswpout_total",
-                "swapin_rate_per_s",
-                "swapout_rate_per_s",
-                "cpu_usage_pct",
-                "read_ios_total",
-                "write_ios_total",
-                "read_iops",
-                "write_iops",
-                "rx_bytes_total",
-                "tx_bytes_total",
-                "rx_rate_Bps",
-                "tx_rate_Bps",
-            ])
+            writer.writerow(self.HEADER)
 
     def append(self, d: DerivedSnapshot) -> None:
         with open(self.path, "a", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow([
                 f"{d.timestamp:.6f}",
+                d.timestamp_iso,
                 d.host,
                 f"{d.elapsed_s:.6f}",
                 f"{d.load1:.6f}",
@@ -449,35 +509,100 @@ class CsvExporter:
             ])
 
 
+def sleep_interruptible(seconds: float) -> None:
+    end = time.monotonic() + max(seconds, 0.0)
+    while running:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(remaining, 0.2))
+
+
+def positive_float(value: str) -> float:
+    parsed = float(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("value must be non-negative")
+    return parsed
+
+
+def non_negative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("value must be non-negative")
+    return parsed
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Linux perf delta checker")
+    parser.add_argument("-i", "--interval", type=positive_float, default=0.0)
+    parser.add_argument("-c", "--count", type=non_negative_int, default=0)
+    parser.add_argument("--csv", type=str, default=None)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--json-pretty", action="store_true")
+    parser.add_argument("--framed", action="store_true")
+    parser.add_argument("--warmup", type=positive_float, default=0.25)
+    parser.add_argument("--width", type=int, default=None)
+    parser.add_argument("--iso-time", action="store_true")
+    parser.add_argument("--include-disk", type=str, default=None)
+    parser.add_argument("--exclude-disk", type=str, default="loop*,ram*")
+    parser.add_argument("--include-iface", type=str, default=None)
+    parser.add_argument("--exclude-iface", type=str, default=None)
+    parser.add_argument("--include-loopback", action="store_true")
+    parser.add_argument("--no-cpu-clamp", action="store_true")
+    return parser
+
+
+def emit_snapshot(
+    derived: DerivedSnapshot,
+    *,
+    use_json: bool,
+    json_pretty: bool,
+    renderer: Renderer,
+    exporter: Optional[CsvExporter],
+) -> None:
+    if use_json:
+        if json_pretty:
+            print(json.dumps(asdict(derived), ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(asdict(derived), ensure_ascii=False))
+    elif renderer is not None:
+        if renderer.use_iso_time and False:
+            pass
+        if args_framed(renderer):
+            renderer.print_framed(derived)
+        else:
+            renderer.print_line(derived)
+
+    if exporter:
+        exporter.append(derived)
+
+
+def args_framed(renderer: Renderer) -> bool:
+    return getattr(renderer, "_framed", False)
+
+
+def attach_framed(renderer: Renderer, framed: bool) -> Renderer:
+    setattr(renderer, "_framed", framed)
+    return renderer
+
+
 def main() -> None:
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
-    parser = argparse.ArgumentParser(description="Linux perf delta checker")
-    parser.add_argument("-i", "--interval", type=float, default=0.0)
-    parser.add_argument("-c", "--count", type=int, default=0)
-    parser.add_argument("--csv", type=str, default=None)
-    parser.add_argument("--json", action="store_true")
-    parser.add_argument("--framed", action="store_true")
-    parser.add_argument("--warmup", type=float, default=0.25)
-    parser.add_argument("--width", type=int, default=None)
+    parser = build_parser()
     args = parser.parse_args()
 
-    if args.interval < 0:
-        print("interval must be non-negative", file=sys.stderr)
-        sys.exit(1)
+    disk_matcher = DeviceMatcher(args.include_disk, args.exclude_disk)
+    net_matcher = DeviceMatcher(args.include_iface, args.exclude_iface)
 
-    if args.warmup < 0:
-        print("warmup must be non-negative", file=sys.stderr)
-        sys.exit(1)
-
-    if args.count < 0:
-        print("count must be non-negative", file=sys.stderr)
-        sys.exit(1)
-
-    collector = ProcCollector()
-    calculator = DeltaCalculator()
-    renderer = Renderer(width=args.width)
+    collector = ProcCollector(
+        disk_matcher=disk_matcher,
+        net_matcher=net_matcher,
+        include_loopback=args.include_loopback,
+    )
+    calculator = DeltaCalculator(clamp_cpu=not args.no_cpu_clamp)
+    renderer = attach_framed(Renderer(width=args.width, use_iso_time=args.iso_time), args.framed)
 
     exporter = None
     if args.csv:
@@ -486,46 +611,42 @@ def main() -> None:
 
     prev = collector.collect()
 
-    if args.interval <= 0 and args.warmup > 0:
-        time.sleep(args.warmup)
+    if args.interval <= 0:
+        if args.warmup > 0:
+            sleep_interruptible(args.warmup)
+        if not running:
+            return
         curr = collector.collect()
         derived = calculator.derive(prev, curr)
-
-        if args.json:
-            print(json.dumps(asdict(derived), ensure_ascii=False))
-        elif args.framed:
-            renderer.print_framed(derived)
-        else:
-            renderer.print_line(derived)
-
-        if exporter:
-            exporter.append(derived)
+        emit_snapshot(
+            derived,
+            use_json=args.json or args.json_pretty,
+            json_pretty=args.json_pretty,
+            renderer=renderer,
+            exporter=exporter,
+        )
         return
 
     iteration = 0
 
     while running:
-        if args.interval > 0:
-            time.sleep(args.interval)
+        sleep_interruptible(args.interval)
+        if not running:
+            break
 
         curr = collector.collect()
         derived = calculator.derive(prev, curr)
 
-        if args.json:
-            print(json.dumps(asdict(derived), ensure_ascii=False))
-        elif args.framed:
-            renderer.print_framed(derived)
-        else:
-            renderer.print_line(derived)
-
-        if exporter:
-            exporter.append(derived)
+        emit_snapshot(
+            derived,
+            use_json=args.json or args.json_pretty,
+            json_pretty=args.json_pretty,
+            renderer=renderer,
+            exporter=exporter,
+        )
 
         prev = curr
         iteration += 1
-
-        if args.interval <= 0:
-            break
 
         if args.count > 0 and iteration >= args.count:
             break
